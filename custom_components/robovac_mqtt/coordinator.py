@@ -40,6 +40,9 @@ from .api.map_stream import (
     render_map_png,
     try_decode_as_dynamic_data,
     try_extract_map_data,
+    try_extract_map_description,
+    try_extract_room_params,
+    try_extract_stream_metadata,
 )
 from .api.parser import update_state
 from .const import (
@@ -141,8 +144,12 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
         )
         self._pending_dock_status: str | None = None
         self.last_seen_segments: list[Any] | None = None
+        # Discovered saved maps {cloud_mapid: name}, learned from MapDescription
+        # frames on the biz/ stream and persisted; backs the Active Map selector.
+        self.last_seen_maps: dict[int, str] = {}
         self._store = Store(hass, 1, f"{DOMAIN}.{self.device_id}")
         self._map_data_chan_id: int | None = None
+        self._stream_channel_ids: dict[str, int] = {}
         self._map_data: MapData | None = None
         self._robot_pixel: tuple[int, int] | None = None
         self._robot_trail: list[tuple[int, int]] = []
@@ -397,6 +404,17 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                     new_state, dock_status=effective_current_status
                 )
 
+                # Remember every visited map id so the Switch Map selector can switch
+                # to any map the robot has been on — including the one active at
+                # STARTUP, which never arrives as a map_id "change" and so was
+                # previously dropped from the selector until the robot switched to it
+                # again. Seeding the current map on every state (not only on a change)
+                # fixes that; the helper no-ops once the id is known, so it stays cheap.
+                # map_id rides this DPS path reliably (the signal the Active Map sensor
+                # tracks); the friendly name is layered in from the biz MapDescription
+                # stream when seen, else the option shows as "Map (ID: <id>)".
+                self._remember_map_id(new_state.map_id)
+
                 self.async_set_updated_data(state_to_publish)
 
                 # Re-render now that self.data reflects the new activity/dock state.
@@ -430,6 +448,62 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
 
         channel_id, hex_data = result
         _LOGGER.debug("biz/ protocol-41 channel_id=%d, hex_len=%d", channel_id, len(hex_data))
+
+        # The device assigns channel numbers dynamically. Decode Metadata first
+        # instead of assuming that room params always use channel 4.
+        metadata = try_extract_stream_metadata(hex_data)
+        if metadata is not None and len(metadata) >= 2:
+            self._stream_channel_ids.update(metadata)
+            _LOGGER.debug(
+                "Discovered biz channel map for %s: %s",
+                self.device_name,
+                self._stream_channel_ids,
+            )
+            return
+
+        # Map discovery: a small single-shot MapDescription frame carries the
+        # active map's id + friendly name (delivered on a map switch). Capture it
+        # for the Active Map selector, persist, and notify entities.
+        desc = try_extract_map_description(hex_data)
+        if desc is not None:
+            map_id, name = desc
+            if self.last_seen_maps.get(map_id) != name:
+                self.last_seen_maps[map_id] = name
+                _LOGGER.debug(
+                    "Discovered map %d = %r for %s", map_id, name, self.device_name
+                )
+                self.async_update_listeners()
+                self.hass.async_create_task(self.async_save_maps())
+            return
+
+        # RoomParams is normally routed by Metadata, but some C20 sessions do
+        # not deliver Metadata before the first room frame. Try small frames
+        # opportunistically as RoomParams before treating them as robot pose.
+        room_channel = self._stream_channel_ids.get("room_params")
+        if channel_id == room_channel or len(hex_data) < 200:
+            room_data = try_extract_room_params(hex_data)
+            if room_data is not None and room_data["rooms"]:
+                rooms = room_data["rooms"]
+                map_id = room_data["map_id"]
+                new_state = replace(
+                    self.data,
+                    rooms=rooms,
+                    map_id=map_id or self.data.map_id,
+                    received_fields=self.data.received_fields | {"rooms"},
+                )
+                self.async_set_updated_data(new_state)
+                if self._segment_update_cancel:
+                    self._segment_update_cancel()
+                self._segment_update_cancel = async_call_later(
+                    self.hass, 2.0, self._async_commit_segment_changes
+                )
+                _LOGGER.debug(
+                    "Published %d rooms for map %d on %s",
+                    len(rooms),
+                    map_id,
+                    self.device_name,
+                )
+                return
 
         # Small channels (<200 hex chars = ~100 bytes): try as robot pose (DynamicData).
         if len(hex_data) < 200:
@@ -493,6 +567,33 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             map_data.ban_mop_zones = self._map_data.ban_mop_zones
 
         self._map_data = map_data
+
+        # MapBackup carries RoomParams alongside the map pixels. Publish those
+        # rooms into the vacuum state as well as using them for map labels.
+        if map_data.room_names:
+            rooms = [
+                {"id": room_id, "name": name}
+                for room_id, name in sorted(map_data.room_names.items())
+            ]
+            if rooms != self.data.rooms:
+                self.async_set_updated_data(
+                    replace(
+                        self.data,
+                        rooms=rooms,
+                        received_fields=self.data.received_fields | {"rooms"},
+                    )
+                )
+                if self._segment_update_cancel:
+                    self._segment_update_cancel()
+                self._segment_update_cancel = async_call_later(
+                    self.hass, 2.0, self._async_commit_segment_changes
+                )
+                _LOGGER.debug(
+                    "Published %d rooms from MapBackup for %s",
+                    len(rooms),
+                    self.device_name,
+                )
+
         self._rerender_map()
 
     def _pose_to_pixel(self, x_cm: int, y_cm: int) -> tuple[int, int] | None:
@@ -842,6 +943,9 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
                 len(self.last_seen_segments) if self.last_seen_segments else 0,
                 self.device_name,
             )
+            self.last_seen_maps = {
+                int(k): v for k, v in (data.get("last_seen_maps") or {}).items()
+            }
             if map_b64 := data.get("map_image_png"):
                 self.map_image = base64.b64decode(map_b64)
                 _LOGGER.debug(
@@ -926,3 +1030,44 @@ class EufyCleanCoordinator(DataUpdateCoordinator[VacuumState]):
             len(segments_payload),
             self.device_name,
         )
+
+    def _remember_map_id(self, map_id: int | None) -> None:
+        """Record a visited map id into ``last_seen_maps`` (id-only; the friendly name
+        is layered in later from the biz ``MapDescription`` stream) and persist it.
+
+        The single path both a live DPS ``map_id`` change and the map active at startup
+        go through. The startup map never arrives as a "change", so seeding the current
+        map on every state is what keeps it in the Switch Map selector after switching
+        away. No-op for a missing / non-positive id or one already known, so it is cheap
+        to call on every state update.
+        """
+        if map_id and map_id > 0 and map_id not in self.last_seen_maps:
+            self.last_seen_maps[map_id] = ""
+            self.hass.async_create_task(self.async_save_maps())
+
+    async def async_save_maps(self) -> None:
+        """Persist discovered saved-map id→name to storage."""
+        data = await self._store.async_load() or {}
+        data["last_seen_maps"] = {str(k): v for k, v in self.last_seen_maps.items()}
+        await self._store.async_save(data)
+        _LOGGER.debug(
+            "Saved %s discovered maps to storage for %s",
+            len(self.last_seen_maps),
+            self.device_name,
+        )
+
+    async def async_forget_map(self, cloud_mapid: int) -> bool:
+        """Drop a map id from ``last_seen_maps``, persist, and refresh listeners so the
+        Switch Map selector stops offering it.
+
+        For maps that no longer exist on the device — deleted in the app or wiped by a
+        factory reset — which otherwise linger forever: the list is learn-as-seen and the
+        device exposes no authoritative map list to auto-reconcile against. Local only;
+        nothing is sent to the robot. Returns True if a map was removed.
+        """
+        if self.last_seen_maps.pop(cloud_mapid, None) is None:
+            return False
+        await self.async_save_maps()
+        self.async_update_listeners()
+        _LOGGER.debug("Forgot map %d for %s", cloud_mapid, self.device_name)
+        return True
